@@ -17,27 +17,68 @@ if ((Test-Path (Join-Path $destination "libmpv-2.dll")) -and -not $Force) {
     exit 0
 }
 
-New-Item -ItemType Directory -Path $tempRoot, $extractPath -Force | Out-Null
-try {
-    $feedItems = Invoke-RestMethod -Uri "https://sourceforge.net/projects/mpv-player-windows/rss?path=/libmpv"
+function Resolve-UpstreamAsset {
+    $headers = @{ "User-Agent" = "Eclipse-Player-Build" }
+    if ($env:GITHUB_TOKEN) {
+        $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)"
+    }
+    try {
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers $headers
+        $asset = $release.assets |
+            Where-Object { ([string]$_.name) -match "^mpv-dev-x86_64-\d{8}-git-[0-9a-f]+\.7z$" } |
+            Select-Object -First 1
+        if ($asset -and $asset.browser_download_url) {
+            $sha256 = ""
+            if ($asset.digest -and ([string]$asset.digest).StartsWith("sha256:")) {
+                $sha256 = ([string]$asset.digest).Substring(7).ToLowerInvariant()
+            }
+            return @{
+                Uri = [string]$asset.browser_download_url
+                ExpectedSize = [long]$asset.size
+                ExpectedSha256 = $sha256
+                ExpectedMd5 = ""
+            }
+        }
+    }
+    catch {
+        Write-Warning "GitHub release lookup failed ($($_.Exception.Message)); falling back to SourceForge RSS."
+    }
+
+    $feedItems = Invoke-RestMethod -Uri "https://sourceforge.net/projects/mpv-player-windows/rss?path=/libmpv" -Headers @{ "User-Agent" = "Eclipse-Player-Build" }
     $assetItem = $feedItems |
         Where-Object { ([string]$_.link) -match "/mpv-dev-x86_64-\d{8}-git-[0-9a-f]+\.7z/download" } |
         Select-Object -First 1
-    $asset = [string]$assetItem.link
-    if (-not $asset) {
-        throw "Could not find a standard x86_64 libmpv development archive in the upstream feed."
+    $assetLink = [string]$assetItem.link
+    if (-not $assetLink) {
+        throw "Could not find a standard x86_64 libmpv development archive in upstream releases."
     }
     $expectedMd5 = [string]$assetItem.content.InnerText
     $expectedSize = [long]$assetItem.content.filesize
-    $archiveUri = $asset -replace "/download$", ""
-    Write-Host "Downloading $archiveUri"
     if (-not $expectedMd5 -or -not $expectedSize) {
         throw "The upstream feed did not provide the expected file size and MD5."
     }
+    return @{
+        Uri = ($assetLink -replace "/download$", "")
+        ExpectedSize = $expectedSize
+        ExpectedSha256 = ""
+        ExpectedMd5 = $expectedMd5.ToLowerInvariant()
+    }
+}
+
+New-Item -ItemType Directory -Path $tempRoot, $extractPath -Force | Out-Null
+try {
+    $resolved = Resolve-UpstreamAsset
+    $archiveUri = $resolved.Uri
+    $expectedSize = $resolved.ExpectedSize
+    $expectedSha256 = $resolved.ExpectedSha256
+    $expectedMd5 = $resolved.ExpectedMd5
+
+    Write-Host "Downloading $archiveUri"
     Add-Type -AssemblyName System.Net.Http
     $handler = [System.Net.Http.HttpClientHandler]::new()
     $handler.AllowAutoRedirect = $true
     $client = [System.Net.Http.HttpClient]::new($handler)
+    $client.DefaultRequestHeaders.UserAgent.ParseAdd("Eclipse-Player-Build/0.2.0")
     try {
         $response = $client.GetAsync($archiveUri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
         [void]$response.EnsureSuccessStatusCode()
@@ -67,14 +108,19 @@ try {
         $handler.Dispose()
     }
 
-    $actualMd5 = (Get-FileHash -LiteralPath $archivePath -Algorithm MD5).Hash.ToLowerInvariant()
-    if ($expectedMd5 -and $actualMd5 -ne $expectedMd5.ToLowerInvariant()) {
-        throw "Archive MD5 does not match the upstream feed."
-    }
     if ($expectedSize -and (Get-Item -LiteralPath $archivePath).Length -ne $expectedSize) {
-        throw "Archive size does not match the upstream feed."
+        throw "Archive size does not match upstream metadata."
     }
     $hash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($expectedSha256 -and $hash -ne $expectedSha256) {
+        throw "Archive SHA-256 does not match upstream metadata (expected $expectedSha256, got $hash)."
+    }
+    if ($expectedMd5) {
+        $actualMd5 = (Get-FileHash -LiteralPath $archivePath -Algorithm MD5).Hash.ToLowerInvariant()
+        if ($actualMd5 -ne $expectedMd5) {
+            throw "Archive MD5 does not match the upstream feed."
+        }
+    }
     Write-Host "SHA-256: $hash"
 
     $tar = Get-Command tar.exe -ErrorAction SilentlyContinue

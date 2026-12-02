@@ -33,8 +33,22 @@ jobs:
 
       - name: Fetch prebuilt libmpv runtime
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           .\scripts\get-libmpv.ps1
+
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          $found = @(
+            (Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+          if (-not $found) {
+            choco install innosetup -y --no-progress
+          }
 
       - name: Run non-GUI JSON store & syntax checks
         shell: pwsh
