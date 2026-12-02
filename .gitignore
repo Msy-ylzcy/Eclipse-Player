@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.log
+.venv/
+vendor/mpv/
+logs/
+tmp/
+temp/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.zip
+*.7z
+*.tmp

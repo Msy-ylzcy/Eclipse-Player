@@ -1,0 +1,1 @@
+"""Local libmpv desktop player."""
