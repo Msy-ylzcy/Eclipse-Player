@@ -223,6 +223,21 @@ def main() -> int:
             ):
                 raise RuntimeError("Custom speed preset was not added.")
             window.speed_spin.setValue(0.5)
+            # Regression: toggling fullscreen, speed drawer, menus, and resizing while playing must never deadlock
+            window.speed_toggle_button.click()
+            app.processEvents()
+            if not window.speed_drawer.isVisible():
+                raise RuntimeError("Speed drawer did not open when toggled.")
+            window.fullscreen_button.click()
+            app.processEvents()
+            if not window.isFullScreen():
+                raise RuntimeError("Fullscreen button did not enter fullscreen.")
+            window._handle_escape()
+            app.processEvents()
+            if window.isFullScreen():
+                raise RuntimeError("Escape did not exit fullscreen.")
+            window.resize(960, 620)
+            app.processEvents()
             window.video.keyPressed.emit(0x27, False)
             window.video.keyPressed.emit(0x27, True)
             QTimer.singleShot(350, check_temporary_speed)

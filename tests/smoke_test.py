@@ -5,23 +5,15 @@ import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, Qt, QTimer, QUrl
+from PySide6.QtGui import QDropEvent, QKeyEvent, QMouseEvent, QWheelEvent
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.mpv_backend import MpvBackend
+from app.paths import resolve_libmpv_path
 from app.video_surface import VideoSurface
-
-
-class DropFiles(ctypes.Structure):
-    _fields_ = [
-        ("files_offset", ctypes.c_uint32),
-        ("x", ctypes.c_int32),
-        ("y", ctypes.c_int32),
-        ("non_client", ctypes.c_int32),
-        ("wide", ctypes.c_int32),
-    ]
 
 
 def main() -> int:
@@ -39,7 +31,7 @@ def main() -> int:
     backend: MpvBackend | None = None
     failure: list[Exception] = []
     try:
-        library = Path(__file__).resolve().parents[1] / "vendor" / "mpv" / "libmpv-2.dll"
+        library = resolve_libmpv_path()
         backend = MpvBackend(library, int(surface.winId()))
         surface.install_input_bridge()
         bridge = surface._input_bridge
@@ -55,17 +47,21 @@ def main() -> int:
             "keyups": [],
             "drop": [],
         }
-        backend.signals.event.connect(lambda name, value: events.append((name, value)))
-        bridge.clicked.connect(lambda: clicks.__setitem__("single", clicks["single"] + 1))
-        bridge.doubleClicked.connect(
+        backend.signals.event.connect(
+            lambda name, value: events.append((name, value))
+        )
+        surface.clicked.connect(
+            lambda: clicks.__setitem__("single", clicks["single"] + 1)
+        )
+        surface.doubleClicked.connect(
             lambda: clicks.__setitem__("double", clicks["double"] + 1)
         )
-        bridge.wheelDelta.connect(clicks["wheel"].append)
-        bridge.keyPressed.connect(
+        surface.wheelDelta.connect(clicks["wheel"].append)
+        surface.keyPressed.connect(
             lambda key, auto_repeat: clicks["keys"].append((key, auto_repeat))
         )
-        bridge.keyReleased.connect(clicks["keyups"].append)
-        bridge.filesDropped.connect(clicks["drop"].extend)
+        surface.keyReleased.connect(clicks["keyups"].append)
+        surface.filesDropped.connect(clicks["drop"].extend)
         backend.command(
             "loadfile",
             "av://lavfi:testsrc=duration=0.7:size=640x360:rate=30",
@@ -73,40 +69,136 @@ def main() -> int:
         )
 
         user32 = ctypes.WinDLL("user32")
-        kernel32 = ctypes.WinDLL("kernel32")
-        user32.SendMessageW.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint,
-            ctypes.c_size_t,
-            ctypes.c_ssize_t,
-        ]
-        user32.SendMessageW.restype = ctypes.c_ssize_t
-        kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
-        kernel32.GlobalAlloc.restype = ctypes.c_void_p
-        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
-        kernel32.GlobalLock.restype = ctypes.c_void_p
-        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
-        kernel32.GlobalUnlock.restype = ctypes.c_int
+        user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
 
         def finish() -> None:
             try:
-                handles = list(bridge._old_procs)
+                handles = bridge.managed_children
                 if not handles:
                     raise RuntimeError("No libmpv child HWND was found.")
-                hwnd = ctypes.c_void_p(handles[0])
-                user32.SendMessageW(hwnd, 0x0202, 0, 0)
-                user32.SendMessageW(hwnd, 0x020A, 120 << 16, 0)
-                user32.SendMessageW(hwnd, 0x0203, 0, 0)
-                user32.SendMessageW(hwnd, 0x0202, 0, 0)
-                user32.SendMessageW(hwnd, 0x0100, 0x20, 0)
-                user32.SendMessageW(hwnd, 0x0100, 0x25, 1 << 30)
-                user32.SendMessageW(hwnd, 0x0101, 0x20, 0)
-                _send_drop(kernel32, user32, hwnd, r"C:\media\smoke.mkv")
+                for handle in handles:
+                    style = user32.GetWindowLongW(ctypes.c_void_p(handle), -16)
+                    if not (style & 0x08000000):
+                        raise RuntimeError(
+                            f"libmpv child HWND {handle} was not disabled (WS_DISABLED missing)."
+                        )
+
+                # Verify zero deadlock during fullscreen + resize transitions while mpv renders
+                window.showFullScreen()
+                app.processEvents()
+                window.showNormal()
+                app.processEvents()
+                window.resize(920, 560)
+                app.processEvents()
+
+                # Dispatch Qt-native events that Windows forwards to VideoSurface once child HWND is disabled
+                center = QPointF(surface.width() / 2.0, surface.height() / 2.0)
+                global_center = QPointF(surface.mapToGlobal(center.toPoint()))
+                QApplication.sendEvent(
+                    surface,
+                    QMouseEvent(
+                        QMouseEvent.Type.MouseButtonRelease,
+                        center,
+                        global_center,
+                        Qt.MouseButton.LeftButton,
+                        Qt.MouseButton.NoButton,
+                        Qt.KeyboardModifier.NoModifier,
+                    ),
+                )
+                QApplication.sendEvent(
+                    surface,
+                    QWheelEvent(
+                        center,
+                        global_center,
+                        QPoint(0, 0),
+                        QPoint(0, 120),
+                        Qt.MouseButton.NoButton,
+                        Qt.KeyboardModifier.NoModifier,
+                        Qt.ScrollPhase.NoScrollPhase,
+                        False,
+                    ),
+                )
+                QApplication.sendEvent(
+                    surface,
+                    QMouseEvent(
+                        QMouseEvent.Type.MouseButtonDblClick,
+                        center,
+                        global_center,
+                        Qt.MouseButton.LeftButton,
+                        Qt.MouseButton.LeftButton,
+                        Qt.KeyboardModifier.NoModifier,
+                    ),
+                )
+                QApplication.sendEvent(
+                    surface,
+                    QMouseEvent(
+                        QMouseEvent.Type.MouseButtonRelease,
+                        center,
+                        global_center,
+                        Qt.MouseButton.LeftButton,
+                        Qt.MouseButton.NoButton,
+                        Qt.KeyboardModifier.NoModifier,
+                    ),
+                )
+                QApplication.sendEvent(
+                    surface,
+                    QKeyEvent(
+                        QKeyEvent.Type.KeyPress,
+                        Qt.Key.Key_Space,
+                        Qt.KeyboardModifier.NoModifier,
+                        "",
+                        False,
+                    ),
+                )
+                QApplication.sendEvent(
+                    surface,
+                    QKeyEvent(
+                        QKeyEvent.Type.KeyPress,
+                        Qt.Key.Key_Left,
+                        Qt.KeyboardModifier.NoModifier,
+                        "",
+                        True,
+                    ),
+                )
+                QApplication.sendEvent(
+                    surface,
+                    QKeyEvent(
+                        QKeyEvent.Type.KeyRelease,
+                        Qt.Key.Key_Space,
+                        Qt.KeyboardModifier.NoModifier,
+                        "",
+                        False,
+                    ),
+                )
+                mime = QMimeData()
+                mime.setUrls([QUrl.fromLocalFile(r"C:\media\smoke.mkv")])
+                drag_enter = QDropEvent(
+                    center,
+                    Qt.DropAction.CopyAction,
+                    mime,
+                    Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.NoModifier,
+                    QEvent.Type.DragEnter,
+                )
+                surface.dragEnterEvent(drag_enter)
+                if not drag_enter.isAccepted():
+                    raise RuntimeError("VideoSurface rejected local file drag-enter.")
+                drop = QDropEvent(
+                    center,
+                    Qt.DropAction.CopyAction,
+                    mime,
+                    Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+                surface.dropEvent(drop)
 
                 def verify() -> None:
                     loaded = any(name == "file-loaded" for name, _ in events)
                     if not loaded:
-                        failure.append(RuntimeError("libmpv did not report file-loaded."))
+                        failure.append(
+                            RuntimeError("libmpv did not report file-loaded.")
+                        )
                     positions = [
                         value
                         for name, value in events
@@ -122,7 +214,11 @@ def main() -> int:
                         if name == "duration" and isinstance(value, (int, float))
                     ]
                     pauses = [value for name, value in events if name == "pause"]
-                    if not durations or not positions or positions[-1] < durations[-1] - 0.05:
+                    if (
+                        not durations
+                        or not positions
+                        or positions[-1] < durations[-1] - 0.05
+                    ):
                         failure.append(
                             RuntimeError(
                                 f"Finite video did not reach its final frame: "
@@ -136,21 +232,39 @@ def main() -> int:
                             )
                         )
                     if clicks["single"] != 1 or clicks["double"] != 1:
-                        failure.append(RuntimeError(f"Unexpected click events: {clicks}"))
+                        failure.append(
+                            RuntimeError(f"Unexpected click events: {clicks}")
+                        )
                     if clicks["wheel"] != [120]:
-                        failure.append(RuntimeError(f"Unexpected wheel events: {clicks}"))
+                        failure.append(
+                            RuntimeError(f"Unexpected wheel events: {clicks}")
+                        )
                     if clicks["keys"] != [(0x20, False), (0x25, True)]:
-                        failure.append(RuntimeError(f"Unexpected key events: {clicks}"))
+                        failure.append(
+                            RuntimeError(f"Unexpected key events: {clicks}")
+                        )
                     if clicks["keyups"] != [0x20]:
-                        failure.append(RuntimeError(f"Unexpected key-up events: {clicks}"))
-                    if clicks["drop"] != [r"C:\media\smoke.mkv"]:
-                        failure.append(RuntimeError(f"Unexpected drop events: {clicks}"))
+                        failure.append(
+                            RuntimeError(f"Unexpected key-up events: {clicks}")
+                        )
+                    if [
+                        os.path.normcase(os.path.normpath(p)) for p in clicks["drop"]
+                    ] != [os.path.normcase(r"C:\media\smoke.mkv")]:
+                        failure.append(
+                            RuntimeError(f"Unexpected drop events: {clicks}")
+                        )
                     if failure:
                         print("MVP smoke test: FAIL")
                     else:
                         print("MVP smoke test: PASS")
-                        print("libmpv decoded video, advanced time-pos, and held at EOF.")
-                        print("Native click, double-click, wheel, keyboard, and file drop relayed to Qt.")
+                        print(
+                            "libmpv decoded video, advanced time-pos, held at EOF, "
+                            "and survived fullscreen/resize with zero GIL deadlock."
+                        )
+                        print(
+                            "WS_DISABLED passthrough + Qt click, double-click, wheel, "
+                            "keyboard, and file drop verified."
+                        )
                     _close()
 
                 QTimer.singleShot(250, verify)
@@ -176,34 +290,6 @@ def main() -> int:
     if failure:
         raise failure[0]
     return 0
-
-
-def _send_drop(
-    kernel32: ctypes.WinDLL,
-    user32: ctypes.WinDLL,
-    hwnd: ctypes.c_void_p,
-    path: str,
-) -> None:
-    header = DropFiles(ctypes.sizeof(DropFiles), 0, 0, 0, 1)
-    wide_path = ctypes.create_unicode_buffer(path + "\0")
-    total_size = ctypes.sizeof(header) + ctypes.sizeof(wide_path)
-    memory = kernel32.GlobalAlloc(0x0042, total_size)
-    if not memory:
-        raise OSError("GlobalAlloc failed for synthetic WM_DROPFILES test.")
-    address = kernel32.GlobalLock(memory)
-    if not address:
-        raise OSError("GlobalLock failed for synthetic WM_DROPFILES test.")
-    ctypes.memmove(address, ctypes.byref(header), ctypes.sizeof(header))
-    ctypes.memmove(
-        address + ctypes.sizeof(header), wide_path, ctypes.sizeof(wide_path)
-    )
-    kernel32.GlobalUnlock(memory)
-    user32.SendMessageW(
-        hwnd,
-        0x0233,
-        ctypes.cast(memory, ctypes.c_void_p).value,
-        0,
-    )
 
 
 if __name__ == "__main__":

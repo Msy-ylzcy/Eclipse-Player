@@ -1,0 +1,25 @@
+Eclipse Player — Third-Party Licenses & Runtime Notices
+=======================================================
+
+Eclipse Player source code is licensed under the MIT License (see LICENSE).
+
+Standalone Windows builds and installers bundle the following third-party
+open-source runtime components under their respective upstream licenses:
+
+1. Python Runtime (CPython 3.13)
+   License: Python Software Foundation License Version 2
+   https://docs.python.org/3/license.html
+
+2. PySide6 / Qt 6 (QtCore, QtGui, QtWidgets)
+   License: GNU Lesser General Public License v3 (LGPLv3)
+   https://www.qt.io/licensing/
+   Note: PySide6 and Qt libraries are dynamically linked and located inside
+   the `_internal` directory so users may inspect or replace them in
+   accordance with LGPLv3.
+
+3. libmpv (mpv-player-windows prebuilt x86_64)
+   Includes FFmpeg, libass, and Rubber Band components compiled into the
+   upstream prebuilt `libmpv-2.dll`.
+   Licenses: GPLv2+ / LGPLv2.1+ (see upstream mpv-winbuild-cmake project)
+   https://github.com/shinchiro/mpv-winbuild-cmake
+   https://mpv.io/

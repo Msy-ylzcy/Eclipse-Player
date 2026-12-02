@@ -102,6 +102,7 @@ class MpvBackend:
                 "input-default-bindings": "no",
                 "input-builtin-bindings": "no",
                 "input-vo-keyboard": "no",
+                "input-cursor": "no",
                 "keep-open": "yes",
                 "hwdec": "auto-safe",
                 "volume-max": "150",

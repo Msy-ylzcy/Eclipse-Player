@@ -1,0 +1,101 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0)"
+        required: true
+        default: "v0.2.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Python build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install PySide6 pyinstaller pillow
+
+      - name: Fetch prebuilt libmpv runtime
+        shell: pwsh
+        run: |
+          .\scripts\get-libmpv.ps1
+
+      - name: Run non-GUI JSON store & syntax checks
+        shell: pwsh
+        run: |
+          python -m compileall -q app tests
+          python .\tests\json_store_test.py
+
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart("v")
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Build standalone exe and Windows Setup installer
+        shell: pwsh
+        run: |
+          .\scripts\build-installer.ps1 -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $setup = "dist\installer\EclipsePlayer-$ver-win64-setup.exe"
+          $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  EclipsePlayer-$ver-win64-setup.exe" | Set-Content -Encoding ascii -LiteralPath "dist\installer\SHA256SUMS.txt"
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $setup = "dist\installer\EclipsePlayer-$ver-win64-setup.exe"
+          $sums = "dist\installer\SHA256SUMS.txt"
+          $notesPath = "dist\installer\RELEASE_NOTES.md"
+          $notes = @'
+          ## Eclipse Player __TAG__
+
+          ### Highlights
+          - **Warm Obsidian & Terracotta UI**: Redesigned PySide6 frontend with native Windows 10/11 dark titlebar, high-DPI vector icons, custom seek rail with hover time preview, collapsible speed & pitch drawer, and playlist dropdown.
+          - **Fixed Fullscreen / UI Deadlock**: Replaced the foreign-thread Win32 `WndProc` ctypes hook with GIL-safe `WS_DISABLED` child passthrough + Qt-native input handling on `VideoSurface`, eliminating freezes when toggling fullscreen, opening menus/drawers, or resizing.
+          - **Windows Installer (`EclipsePlayer-__VER__-win64-setup.exe`)**: Standard x64 Windows Setup wizard (no admin required by default), bundles Python + PySide6 + `libmpv-2.dll`, creates Start Menu shortcut, and optionally registers Eclipse Player into Windows right-click **"Open with" (打开方式)** menu with clean uninstall support.
+
+          ### Downloads
+          - `EclipsePlayer-__VER__-win64-setup.exe` — Windows x64 Setup installer (recommended)
+          - `SHA256SUMS.txt` — SHA-256 verification checksum
+          '@
+          $notes = $notes.Replace("__TAG__", $tag).Replace("__VER__", $ver)
+          Set-Content -Encoding utf8 -LiteralPath $notesPath -Value $notes
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $setup $sums --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --notes-file $notesPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create $tag $setup $sums --title "Eclipse Player $tag" --notes-file $notesPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
